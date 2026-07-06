@@ -61,6 +61,7 @@ class TestExplanationService(unittest.TestCase):
         """A valid AI response should produce the right explanation fields."""
         import src.ai.client_factory as factory
         original_get = factory.get_ai_client
+        original_chain = factory.get_provider_chain
 
         def fake_get_client(provider_name=None):
             from src.ai.gemini_client import GeminiClient
@@ -74,7 +75,11 @@ class TestExplanationService(unittest.TestCase):
                 return True, json.dumps(SAMPLE_EXPLANATION), None
             return GeminiClient(config, transport=transport)
 
+        # Pin the provider chain explicitly — the real config/ai/active_provider.json
+        # is allowed to change (e.g. groq-first while a quota is exhausted), and this
+        # test asserts gemini specifically, so that ordering must not leak in from disk.
         factory.get_ai_client = fake_get_client
+        factory.get_provider_chain = lambda: ["gemini", "groq", "pdfplumber"]
 
         written = {}
 
@@ -98,11 +103,13 @@ class TestExplanationService(unittest.TestCase):
             self.assertEqual(written.get("provider"), "gemini")
         finally:
             factory.get_ai_client = original_get
+            factory.get_provider_chain = original_chain
 
     def test_explanation_falls_back_to_groq_when_gemini_fails(self):
         """When Gemini fails, Groq should be tried for explanations."""
         import src.ai.client_factory as factory
         original_get = factory.get_ai_client
+        original_chain = factory.get_provider_chain
         groq_called = {"count": 0}
 
         def fake_get_client(provider_name=None):
@@ -129,6 +136,7 @@ class TestExplanationService(unittest.TestCase):
                 return GroqClient(config, transport=transport)
 
         factory.get_ai_client = fake_get_client
+        factory.get_provider_chain = lambda: ["gemini", "groq", "pdfplumber"]
 
         from src.ai.explanation_service import ExplanationService
         svc = ExplanationService(max_per_run=5)
@@ -140,6 +148,7 @@ class TestExplanationService(unittest.TestCase):
             self.assertEqual(groq_called["count"], 1)
         finally:
             factory.get_ai_client = original_get
+            factory.get_provider_chain = original_chain
 
     def test_max_per_run_limits_explanations(self):
         """ExplanationService should respect max_per_run setting."""

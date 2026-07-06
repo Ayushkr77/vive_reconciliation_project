@@ -73,6 +73,17 @@ def main():
     statement_id = intake_result["statement_id"]
     print(f"    Statement ID: {statement_id}")
 
+    if intake_result.get("bronze_count", 0) == 0:
+        print(f"\n{'#'*65}")
+        print(f"  PIPELINE STOPPED — no invoices extracted")
+        print(f"  Statement ID: {statement_id}")
+        print(f"  All extraction paths (AI providers, OCR, pdfplumber) ran but")
+        print(f"  produced zero usable invoice rows — see Phase 1 output above")
+        print(f"  for which providers failed and why (e.g. quota exhaustion).")
+        print(f"  Nothing to generate a Mock ERP or match against.")
+        print(f"{'#'*65}\n")
+        return
+
     # Phase 2: Mock ERP Generation
     print(f"\n>>> PHASE 2: Mock ERP Generation")
     from src.mock_erp.generator import generate_mock_erp, normalize_erp_to_silver

@@ -66,6 +66,11 @@ def validate_invoice(invoice: dict, rules: dict):
     Validate a single extracted invoice line.
     Returns (is_valid, rejection_reason).
     """
+    # If outstanding_amount is missing but amount exists, use amount as fallback.
+    # This handles vendors whose statements use a single amount column (e.g. KSI "Remaining Amount").
+    if invoice.get("outstanding_amount") is None and invoice.get("amount") is not None:
+        invoice["outstanding_amount"] = invoice["amount"]
+
     required = rules.get("required_fields", ["invoice_number", "outstanding_amount"])
     for field in required:
         val = invoice.get(field)
@@ -133,8 +138,8 @@ def write_to_bronze(invoices: list, schema_result: dict, statement_id: str,
                 inv.get("invoice_number"),
                 inv.get("invoice_date"),
                 inv.get("due_date"),
-                str(inv.get("amount")) if inv.get("amount") is not None else None,
-                str(inv.get("outstanding_amount")) if inv.get("outstanding_amount") is not None else None,
+                str(inv.get("amount") or inv.get("outstanding_amount")) if (inv.get("amount") or inv.get("outstanding_amount")) is not None else None,
+                str(inv.get("outstanding_amount") or inv.get("amount")) if (inv.get("outstanding_amount") or inv.get("amount")) is not None else None,
                 inv.get("ro_number"),
                 inv.get("po_number"),
                 inv.get("work_order_number"),
@@ -485,6 +490,46 @@ def run_intake(pdf_path: str, statement_id: str = None, statement_period: str = 
     print(f"  Invalid/queued:  {len(invalid_invoices)}")
     print(f"  Routing:         {routing}")
     print(f"{'='*60}\n")
+
+    # Auto-suggest exception targets from extracted Silver rows
+    if bronze_count > 0:
+        try:
+            # Get a sample of real invoice numbers and amounts from Silver
+            sample_rows = execute_query(
+                """
+                SELECT invoice_number, outstanding_amount
+                FROM silver_reconciliation_standard
+                WHERE statement_id = ? AND record_source = 'VENDOR_STATEMENT'
+                  AND invoice_number IS NOT NULL
+                  AND outstanding_amount IS NOT NULL
+                ORDER BY outstanding_amount DESC
+                LIMIT 10
+                """,
+                [statement_id]
+            )
+
+            if sample_rows and len(sample_rows) >= 3:
+                # Pick 2 for missing, 1 for amount mismatch
+                missing_candidates = [r["invoice_number"] for r in sample_rows[:2]]
+                mismatch_candidate = sample_rows[2]
+                mismatch_amount = round(mismatch_candidate["outstanding_amount"] * 0.85, 2)
+
+                print(f"\n{'='*60}")
+                print(f"SUGGESTED EXCEPTION TARGETS")
+                print(f"(All from extracted data — safe to use in scenario_config.json)")
+                print(f"{'='*60}")
+                print(f"""
+{{
+  "controlled_exceptions": {{
+    "missing_invoices": {json.dumps(missing_candidates)},
+    "amount_mismatches": {{"{mismatch_candidate['invoice_number']}": {mismatch_amount}}},
+    "duplicate_invoices": [],
+    "pending_posting": []
+  }}
+}}""")
+                print(f"{'='*60}\n")
+        except Exception:
+            pass  # Suggestions are optional — never block the pipeline
 
     return {
         "statement_id": statement_id,

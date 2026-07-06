@@ -1,11 +1,7 @@
 {
-  "_comment": "Controls the mutable Mock ERP generator. The 'controlled_exceptions' block defines exactly which invoices to remove or modify — not random, fully deterministic and editable between reconciliation runs to simulate 'shop posts a missing invoice' scenarios.",
-  "generator_version": "1.0",
-  "default_erp_status": "POSTED",
-  "posting_date_lag_days": {"min": 1, "max": 5},
   "controlled_exceptions": {
-    "missing_invoices": [],
-    "amount_mismatches": {},
+    "missing_invoices": ["46661-1", "46747-2"],
+    "amount_mismatches": {"46649-2": 2472.68},
     "duplicate_invoices": [],
     "pending_posting": []
   }

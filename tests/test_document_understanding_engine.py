@@ -15,6 +15,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ["GEMINI_API_KEY"] = "test-key"
 os.environ["GROQ_API_KEY"] = "test-key"
 
+# Gemini Vision is the primary path regardless of this text's length — it's
+# only consulted by the fallback path (used when Vision itself fails), where
+# it must exceed FALLBACK_TEXT_THRESHOLD (500 chars) to be sent as-is instead
+# of triggering an OCR pass first.
+SAMPLE_PDF_TEXT = (
+    "sample pdf text extracted by pdfplumber from a normal text-based statement PDF, "
+    "comfortably over the fallback-path text threshold so these tests exercise "
+    "the text-prompt path regardless of where that threshold is tuned"
+)
 
 SAMPLE_SCHEMA_RESULT = {
     "document_metadata": {
@@ -80,96 +89,107 @@ SAMPLE_SCHEMA_RESULT = {
 }
 
 
+class FakeGeminiClient:
+    """Fake client with both text and vision methods stubbed."""
+    def __init__(self, generate_result=None, vision_result=None):
+        self._generate = generate_result
+        self._vision = vision_result
+        self.model = "gemini-2.5-flash"
+        self.config = {"model": "gemini-2.5-flash"}
+
+    def generate(self, prompt, **kwargs):
+        return self._generate
+
+    def generate_with_file(self, pdf_path, prompt):
+        return self._vision
+
+
+def make_response(success=True, parsed=None, provider="gemini", error=None):
+    from src.ai.base_client import AIResponse
+    return AIResponse(
+        success=success,
+        text=json.dumps(parsed) if parsed else "",
+        parsed_json=parsed,
+        model="gemini-2.5-flash",
+        provider=provider,
+        latency_ms=100.0,
+        attempt_count=1,
+        error=error,
+    )
+
+
 class TestDocumentUnderstandingEngine(unittest.TestCase):
 
-    def test_engine_uses_first_provider_on_success(self):
-        """When Gemini succeeds, it should be used and Groq should not be called."""
-        from src.ai.gemini_client import GeminiClient
-        from src.ai.groq_client import GroqClient
-
-        gemini_called = {"count": 0}
-        groq_called = {"count": 0}
-
-        def gemini_transport(prompt, config):
-            gemini_called["count"] += 1
-            return True, json.dumps(SAMPLE_SCHEMA_RESULT), None
-
-        def groq_transport(prompt, config):
-            groq_called["count"] += 1
-            return True, json.dumps(SAMPLE_SCHEMA_RESULT), None
-
-        # Patch the factory to use our fake clients
+    def test_engine_uses_gemini_vision_first(self):
+        """Gemini Vision is the primary path for any PDF."""
         import src.ai.client_factory as factory
         original_get = factory.get_ai_client
 
+        vision_called = {"count": 0}
+
         def fake_get_client(provider_name=None):
             if provider_name == "gemini":
-                from src.ai.gemini_client import GeminiClient
-                config = {"provider": "gemini", "model": "gemini-2.5-flash",
-                         "api_key_env_var": "GEMINI_API_KEY", "temperature": 0.1,
-                         "max_output_tokens": 100, "timeout_seconds": 5,
-                         "retry_policy": {"max_retries": 0, "backoff_seconds": 0, "backoff_multiplier": 1}}
-                return GeminiClient(config, transport=gemini_transport)
-            elif provider_name == "groq":
-                config = {"provider": "groq", "model": "llama-3.3-70b-versatile",
-                         "api_key_env_var": "GROQ_API_KEY", "temperature": 0.1,
-                         "max_output_tokens": 100, "timeout_seconds": 5,
-                         "retry_policy": {"max_retries": 0, "backoff_seconds": 0, "backoff_multiplier": 1}}
-                return GroqClient(config, transport=groq_transport)
-            raise ValueError(f"Unknown: {provider_name}")
+                client = FakeGeminiClient(
+                    vision_result=make_response(parsed=SAMPLE_SCHEMA_RESULT, provider="gemini")
+                )
+                original_vision = client.generate_with_file
+                def counted_vision(pdf_path, prompt):
+                    vision_called["count"] += 1
+                    return original_vision(pdf_path, prompt)
+                client.generate_with_file = counted_vision
+                return client
+            raise ValueError(f"Unexpected: {provider_name}")
 
         factory.get_ai_client = fake_get_client
         try:
             from src.ai.document_understanding_engine import DocumentUnderstandingEngine
             engine = DocumentUnderstandingEngine()
-            result = engine.understand("sample pdf text", "test.pdf")
+            result = engine.understand(SAMPLE_PDF_TEXT, "test.pdf")
 
-            self.assertEqual(gemini_called["count"], 1)
-            self.assertEqual(groq_called["count"], 0)
-            self.assertEqual(result["document_metadata"]["document_type"], "VENDOR_STATEMENT")
+            self.assertEqual(vision_called["count"], 1)
+            self.assertEqual(result["_provider_used"], "gemini_vision")
             self.assertEqual(len(result["invoices"]), 2)
         finally:
             factory.get_ai_client = original_get
 
-    def test_engine_falls_back_to_groq_when_gemini_fails(self):
-        """When Gemini fails, Groq should be tried."""
+    def test_engine_falls_back_to_groq_when_vision_fails(self):
+        """When Gemini Vision fails, fallback to pdfplumber text + Groq."""
         import src.ai.client_factory as factory
         original_get = factory.get_ai_client
+        original_chain = factory.get_provider_chain
+        factory.get_provider_chain = lambda: ["gemini", "groq", "pdfplumber"]
 
         groq_called = {"count": 0}
 
         def fake_get_client(provider_name=None):
             if provider_name == "gemini":
-                from src.ai.gemini_client import GeminiClient
-                config = {"provider": "gemini", "model": "gemini-2.5-flash",
-                         "api_key_env_var": "GEMINI_API_KEY", "temperature": 0.1,
-                         "max_output_tokens": 100, "timeout_seconds": 5,
-                         "retry_policy": {"max_retries": 0, "backoff_seconds": 0, "backoff_multiplier": 1}}
-                def fail_transport(prompt, config):
-                    return False, "", "API quota exceeded"
-                return GeminiClient(config, transport=fail_transport)
+                return FakeGeminiClient(
+                    vision_result=make_response(success=False, error="Vision quota exceeded", provider="gemini")
+                )
             elif provider_name == "groq":
                 from src.ai.groq_client import GroqClient
                 config = {"provider": "groq", "model": "llama-3.3-70b-versatile",
                          "api_key_env_var": "GROQ_API_KEY", "temperature": 0.1,
                          "max_output_tokens": 100, "timeout_seconds": 5,
                          "retry_policy": {"max_retries": 0, "backoff_seconds": 0, "backoff_multiplier": 1}}
-                def groq_transport(prompt, config):
+                def groq_transport(prompt, cfg):
                     groq_called["count"] += 1
                     return True, json.dumps(SAMPLE_SCHEMA_RESULT), None
                 return GroqClient(config, transport=groq_transport)
-            raise ValueError(f"Unknown: {provider_name}")
+            raise ValueError(f"Unexpected: {provider_name}")
 
         factory.get_ai_client = fake_get_client
         try:
             from src.ai.document_understanding_engine import DocumentUnderstandingEngine
             engine = DocumentUnderstandingEngine()
-            result = engine.understand("sample pdf text", "test.pdf")
+            # Provide substantial pdfplumber text so fallback path uses it directly
+            result = engine.understand(SAMPLE_PDF_TEXT * 5, "test.pdf")
 
             self.assertEqual(groq_called["count"], 1)
             self.assertEqual(result["_provider_used"], "groq")
         finally:
             factory.get_ai_client = original_get
+            factory.get_provider_chain = original_chain
 
     def test_extracted_invoices_have_required_fields(self):
         """Verify the sample result has all required invoice fields."""

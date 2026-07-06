@@ -97,7 +97,7 @@ class GroqClient(AIClient):
             text = response.choices[0].message.content
             return True, text, None
         except Exception as e:
-            return False, "", str(e)
+            return False, "", self._clean_error(str(e))
 
     def _try_parse_json(self, text: str) -> Optional[dict]:
         try:
@@ -111,3 +111,35 @@ class GroqClient(AIClient):
                 except Exception:
                     pass
             return None
+
+    def _clean_error(self, raw_error: str) -> str:
+        """Convert a raw Groq API error into a short, readable message."""
+        if not raw_error:
+            return "unknown error"
+
+        raw = str(raw_error)
+
+        # Token limit
+        if "413" in raw or "Request too large" in raw or "TPM" in raw:
+            import re
+            requested = re.search(r"Requested (\d+)", raw)
+            limit = re.search(r"Limit (\d+)", raw)
+            if requested and limit:
+                return f"request too large ({requested.group(1)} tokens requested, {limit.group(1)} limit)"
+            return "request too large for token limit"
+
+        # Rate limit
+        if "429" in raw or "rate_limit" in raw.lower() or "rate limit" in raw.lower():
+            return "rate limited — try again shortly"
+
+        # Auth
+        if "401" in raw or "invalid_api_key" in raw.lower():
+            return "invalid API key"
+
+        # Timeout
+        if "timeout" in raw.lower():
+            return "request timed out"
+
+        # Generic
+        first_line = raw.split('\n')[0][:100]
+        return first_line
